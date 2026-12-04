@@ -1,0 +1,1385 @@
+%% LEO ICAN System Model
+clear;
+
+%% System Parameters
+S = 12;              % # of satellites
+C = 2;              % # of users
+
+Nx = 16;             % elements along x-axis
+Ny = 16;             % elements along y-axis
+N = Nx*Ny;          % total # of elements per satellite
+
+altitude = 600e3;   % satellite altitude (m)
+fc = 4e9;           % carrier frequency (Hz)
+c0 = 299792458;     % speed of light (m/s)
+lambda = c0/fc;     % wavelength (m)
+% receiver noise parameters
+bandwidth = 50e6;                      % bandwidth (Hz)
+noise_figuredB = 3;           % receiver noise fig (dB)
+noise_W = 10^((-174-30)/10)*bandwidth*...
+    10^(noise_figuredB/10);  % receiver noise power (W)
+% transmitter paramters
+P = 100;            % max transmist power per beam (W)
+gamma_nav = 9;
+
+%% Defining Satellite and User Geometry
+
+% satellite azimuth and elevation angles (deg)
+az = [-115, -80, -45, -5, 30, 135, 230, ...
+    -145, -100, 75, 110, 170];
+el = [38, 55, 62, 50, 40, 47, 36, ...
+    44, 58, 53, 46, 61];
+slant = altitude ./ sind(el);   % d from local origin to each satellite
+
+% convert into Cartesian coordinates (meters)
+sat = [slant(:).*cosd(el(:)).*sind(az(:)), ...
+    slant(:).*cosd(el(:)).*cosd(az(:)), ...
+    altitude*ones(S,1)];
+% user positions in East-North-Up coordinates
+% ex: user1 at origin, user2 80km east and 25km north of user1
+% user = [0, 0, 0; 80e3, 25e3, 0];
+%% new user positions (for variable number of users)
+% user indices
+user_idx = (0:C-1).';
+
+% user spacing in East-North-Up coords
+east_spacing = 80e3;
+north_spacing = 25e3;
+
+user = [user_idx*east_spacing, user_idx*north_spacing, zeros(C,1)];
+
+fprintf('\n--- User Geometry Verification ---\n');
+fprintf('Number of users: %d\n', C);
+fprintf('User matrix size: %d x %d\n', size(user));
+disp(user);
+
+% Test: matrix dimensions
+% disp(size(sat));
+% disp(size(user));
+
+%% Satellite to User Geometry
+H = cell(S, 1);     % init cell array to store channel matrices
+% loop through each satellite
+for s = 1:S
+    % init channel matrix for satellite s
+    H{s} = zeros(N,C);
+
+    % loop through each user
+    for c = 1:C
+        % displacement vector from user to satellite
+        r = sat(s,:) - user(c,:);
+        % satellite to user distance
+        d = norm(r);
+        % direction cosines
+        ux = r(1)/d;
+        uy = r(2)/d;
+
+        %% Uniform Planar Array Steering Vector
+        % element indices for both axis
+        nx = (0:Nx-1).';
+        ny = (0:Ny-1).';
+        % steering vector along x and y-axis
+        vx = exp(-1i*pi*nx*ux)/sqrt(Nx);
+        vy = exp(-1i*pi*ny*uy)/sqrt(Ny);
+        % construct the normalized planar-array steering vector
+        v = kron(vy, vx);
+
+        %% Satellite to User Channel Vector
+        % free-space path gain
+        Gpl = (lambda/(4*pi*d))^2;
+        % normalized channel vector
+        H{s}(:,c) = sqrt(Gpl*N)/sqrt(noise_W)*v;
+    end
+end
+
+% TEST: verify the correct channel dimensions
+% fprintf('Number of satellite channel matrices: %d\n', numel(H));
+% fprintf('Size of H{1}: %d x %d\n', size(H{1}));
+% fprintf('Size of H{7}: %d x %d\n', size(H{7}));
+fprintf('\n--- Expanded System Verification ---\n');
+fprintf('Satellites: %d\n', S);
+fprintf('Users: %d\n', C);
+fprintf('Satellite positions: %d x %d\n', size(sat));
+fprintf('Channel matrices: %d\n', numel(H));
+fprintf('Channel size: %d x %d\n', size(H{12}));
+
+%% Satellite-User Assignment Matrix
+% assignment parameters
+I = 6;      % sats required per user
+K = 8;      % max users per sat
+
+% init binary assignment matrix
+assignment = false(S,C);
+
+% initial serving satellites for each user
+% user1_sats = [1 3 4 5 6];
+% user2_sats = [1 2 3 4 5];
+
+% assign sats to each user
+% assignment(user1_sats,1) = true;
+% assignment(user2_sats,2) = true;
+
+%% Initial Satellite Asignment for Multiple Users
+
+for c = 1:C
+
+    % Satellites with available beam capacity
+    available_sats = find(sum(assignment,2) < K);
+
+    % Ensure enough satellites are available
+    assert(numel(available_sats) >= I, ...
+        'Not enough satellites with available capacity.');
+
+    % Generate combinations of I serving satellites
+    candidate_sets = nchoosek(available_sats,I);
+
+    % Find the combination with minimum GDOP
+    best_GDOP = Inf;
+    selected_sats = [];
+
+    for k = 1:size(candidate_sets,1)
+
+        trial_sats = candidate_sets(k,:);
+
+        gdop_test = calculate_GDOP( ...
+            trial_sats,c,sat,user);
+
+        if gdop_test < best_GDOP
+            best_GDOP = gdop_test;
+            selected_sats = trial_sats;
+        end
+
+    end
+
+    % Check initial navigation feasibility
+    if best_GDOP > gamma_nav
+        warning('User %d initial GDOP %.4f exceeds %.4f', ...
+            c,best_GDOP,gamma_nav);
+    end
+
+    % Assign selected satellites to user
+    assignment(selected_sats,c) = true;
+
+end
+
+
+% displayed assignment matrix
+fprintf('\n--- Satellite User Matrix ---\n');
+disp(double(assignment));
+
+% # of sats assigned to each user
+satellites_per_user = sum(assignment,1);
+% # of users served by each sat
+users_per_satellite = sum(assignment,2);
+
+% verify constraints I and K
+user_constraint = all(satellites_per_user == I);
+satellite_constraint = all(users_per_satellite <= K);
+
+fprintf('Assignment matrix dimensions: %d x %d\n', size(assignment));
+fprintf('Satellites per user: %s\n', mat2str(satellites_per_user));
+fprintf('Users per satellite: %s\n', mat2str(users_per_satellite));
+fprintf('User assignment constraint satisfied: %d\n', user_constraint);
+fprintf('Satellite capacity constrain satisfied: %d\n', ...
+    satellite_constraint);
+
+fprintf('\n--- Expanded Assignment Verification ---\n');
+fprintf('Assignment size: %d x %d\n', size(assignment));
+fprintf('Satellites per user: %s\n', ...
+    mat2str(sum(assignment,1)));
+fprintf('Maximum users per satellite: %d\n', ...
+    max(sum(assignment,2)));
+
+fprintf('\n--- Three User Assignment ---\n');
+disp(double(assignment));
+fprintf('Satellites per user: %s\n', mat2str(sum(assignment,1)));
+fprintf('Max users per satellite: %d\n', max(sum(assignment,2)));
+
+for c = 1:C
+    selected_sats = find(assignment(:,c));
+    gdop = calculate_GDOP(selected_sats,c,sat,user);
+    fprintf('User %d GDOP: %.4f\n',c,gdop);
+end
+
+
+%% Navigation Feasibility for All Users
+gamma_nav = 9;
+
+% GDOP and nav feasibility array
+GDOP_user = zeros(1,C);
+nav_feasibility = false(1,C);
+
+% iterate through each user
+for c = 1:C
+    % find sat assigned to user c
+    selected_sats = find(assignment(:,c));
+    % calc GDOP using (15)
+    GDOP_user(c) = calculate_GDOP(selected_sats,c,sat,user);
+    % check nav constraint
+    nav_feasibility(c) = GDOP_user(c) <= gamma_nav;
+end
+
+% check if all users satisfy nav requirement
+all_nav_feasibility = all(nav_feasibility);
+
+% RESULTS
+fprintf('\n--- Navigation Feasibility ---\n');
+for c = 1:C
+    selected_sats = find(assignment(:,c));
+    fprintf('User %d:\n', c);
+    fprintf('Selected satellites: %s\n', mat2str(selected_sats.'));
+    fprintf('GDOP: %.4f\n', GDOP_user(c));
+    fprintf('Navigation feasible: %d\n', nav_feasibility(c));
+end
+
+fprintf('Entire assignment navigation feasible: %d\n', ...
+    all_nav_feasibility);
+
+%% Navigation Repair for Multiple Users
+% copy original assignment matrix
+assignment_repaired = assignment;
+
+% navigation constraint
+gamma_nav = 9;
+
+% max repair attempts per user
+max_repairs = 15;
+
+fprintf('\n--- Multiuser Navigation Repair ---\n');
+
+% iterate through each user
+for c = 1:C
+    repairs = 0;
+
+    % track previous assignments
+    visited = {};
+
+    while true
+        % current serving satellites
+        current_sats = find(assignment_repaired(:,c)).';
+        % current GDOP
+        GDOP_current = calculate_GDOP(current_sats, c, sat, user);
+
+        % stop repairing this user
+        if GDOP_current <= gamma_nav
+            break;
+        end
+
+        repairs = repairs + 1;
+
+        if repairs > max_repairs
+            fprintf('User %d exceeded repair limit.\n',c);
+            break;
+        end
+
+        visited{end+1} = mat2str(current_sats);
+
+        %% EXIT: Find least contributing satellite
+
+        removal_contribution = zeros(1, length(current_sats));
+
+        for k = 1:length(current_sats)
+            remaining = current_sats;
+            remaining(k) = [];
+
+            GDOP_without = calculate_GDOP(remaining, c, sat, user);
+            removal_contribution(k) = GDOP_without^2 - GDOP_current^2;
+        end
+
+        % remove least-contributing satellite
+        [~, exit_index] = min(removal_contribution);
+        exit_sat = current_sats(exit_index);
+
+        remaining_sats = current_sats;
+        remaining_sats(exit_index) = [];
+
+        %% JOIN: Evaluate replacement candidates
+
+        % satellites not in remaining selection
+        candidate_sats = setdiff(1:S, remaining_sats);
+
+        % GDOP of remaining satellites
+        GDOP_before_join  = calculate_GDOP(remaining_sats, c, sat, user);
+
+        % calculate topology contributions
+        join_contribution = zeros(1, length(candidate_sats));
+
+        for k = 1:length(candidate_sats)
+            trial_sats = [remaining_sats candidate_sats(k)];
+
+            GDOP_after = calculate_GDOP(trial_sats, c, sat, user);
+
+            join_contribution(k) = GDOP_before_join^2 - GDOP_after^2;
+        end
+
+        % sort candidates by navidation contribution
+        [~, order] = sort(join_contribution, 'descend');
+
+        %% Test candidate replacements
+        accepted = false;
+
+        for idx = order
+
+            join_sat = candidate_sats(idx);
+
+            % check whether satellite has available beam capacity
+            if sum(assignment_repaired(join_sat,:)) >= K && ...
+                    join_sat ~= exit_sat
+                continue;
+            end
+
+            % construct trial assignment
+            trial_assignment = assignment_repaired;
+
+            trial_assignment(exit_sat,c) = false;
+            trial_assignment(join_sat,c) = true;
+
+            % check satellite capacity
+            if any(sum(trial_assignment,2) > K)
+                continue;
+            end
+
+            % avoid revisiting previous assignments
+            trial_sats = find(trial_assignment(:,c)).';
+
+            if any(strcmp(visited, mat2str(trial_sats)))
+                continue;
+            end
+
+            % calculate updated GDOP
+            GDOP_new = calculate_GDOP(trial_sats, c, sat, user);
+
+            % accept ONLY if navigation improves
+            if GDOP_new < GDOP_current - 1e-7
+                fprintf('User %d: Satellite %d -> %d\n',...
+                    c, exit_sat, join_sat);
+                fprintf('GDOP: %.4f -> %.4f\n', ...
+                    GDOP_current, GDOP_new);
+
+                % update assignment
+                assignment_repaired = trial_assignment;
+
+                accepted = true;
+                break;
+            end
+        end
+
+        % no acceptable replacement
+        if ~accepted
+            fprintf('No improving replacement for User %d.\n', c);
+            break;
+        end
+
+    end
+
+end
+
+%% Verify Final Assignment
+fprintf('\n--- Repaired Assignment ---\n');
+disp(double(assignment_repaired));
+
+for c = 1:C
+    selected_sats = find(assignment_repaired(:,c));
+    gdop = calculate_GDOP(selected_sats, c, sat, user);
+    fprintf('User %d satellites: %s\n',...
+        c, mat2str(selected_sats.'));
+    fprintf('User %d GDOP: %.4f\n', c, gdop);
+    fprintf('User %d naviation feasible: %d\n', ...
+        c, gdop <= gamma_nav);
+end
+
+fprintf('Satellite capacity satisfied: %d\n', ...
+    all(sum(assignment_repaired,2) <= K));
+fprintf('User assignment counts satisfied: %d\n', ...
+    all(sum(assignment_repaired,1) == I));
+
+%% Channel Matrices for Assigned User
+% using repaired satellite-user assignment
+A_comm = assignment_repaired;
+
+% init cell arrays
+H_active = cell(S,1);
+active_users = cell(S,1);
+
+% num of active satellites
+num_active = 0;
+
+fprintf('\n--- Assigned Satellite Channels ---\n');
+
+% iterate through every satellite
+for s = 1:S
+    % identify users assigned to satellite s
+    selected_users = find(A_comm(s,:));
+
+    % store assigned user indices
+    active_users{s} = selected_users;
+
+    % number of users served by satellite s
+    num_users = length(selected_users);
+
+    % skip satellites without assigned users
+    if num_users == 0
+        fprintf('Satellite %d: Inactive\n', s);
+        continue;
+    end
+
+    % count active satellites
+    num_active = num_active + 1;
+
+    % extract channels for assigned users
+    H_active{s} = H{s}(:, selected_users);
+
+    % Display
+    fprintf('Satellite %d:\n', s);
+    fprintf('Assigned users: %s\n', mat2str(selected_users));
+    fprintf('Channel matrix size: %d x %d\n', size(H_active{s}));
+end
+
+fprintf('\nTotal active satellites: %d\n', num_active);
+
+%% DC Beamforming for All Active Satellites
+% init satellite results
+DC_results = cell(S,1);
+
+% store individual satellite user rates (Mb/s)
+link_rates = nan(S,C);
+% total transmission rate for each user
+user_rates = zeros(1,C);
+
+% init total network sum rate
+network_sum_rate = 0;
+% trach comm feasibility
+comm_feasible = true;
+
+fprintf('\n--- Network DC Beamforming Results ---\n');
+
+% iterate through all satellites
+for s = 1:S
+    % identify assigned users
+    selected_users = find(assignment_repaired(s,:));
+
+    % skip inactive satellites
+    if isempty(selected_users)
+        fprintf('Satellite %d: Inactive\n', s);
+        continue;
+    end
+
+    % extract channel for assigned users
+    Hs_active = H{s}(:, selected_users);
+
+    % optimize DC beamforming for this satellite
+    result_s = optimize_DC(Hs_active,P,bandwidth);
+
+    % store optimization results
+    DC_results{s} = result_s;
+
+    % store individual link rates
+    link_rates(s, selected_users) = result_s.rate;
+
+    % accumulate user transmission rates
+    user_rates(selected_users) = user_rates(selected_users) + ...
+        result_s.rate;
+
+    % accumulate network sum rate
+    network_sum_rate = network_sum_rate + result_s.sum_rate;
+
+    % check feasibility
+    if ~result_s.feasible
+        comm_feasible = false;
+    end
+
+    % Display
+    fprintf('\nSatellite %d:\n',s);
+    fprintf('Assigned users: %s\n', mat2str(selected_users));
+    fprintf('Individual rates: %s Mb/s\n', mat2str(result_s.rate,4));
+    fprintf('Satellite sum rate: %.4f Mb/s\n', result_s.sum_rate);
+    fprintf('Communication feasible: %d\n', result_s.feasible);
+end
+
+%% Network Communication Summary
+fprintf('\n--- Network Communication Summary ---\n');
+fprintf('Total network sum rate: %.4f Mb/s\n', network_sum_rate);
+fprintf('Total rates per user: %s Mb/s\n', mat2str(user_rates,4));
+fprintf('Entire assignment communication feasible: %d\n', comm_feasible);
+
+%% Communication and Navigation Reference Values
+% weighting factor
+rho = 1;
+
+% nadir reference values
+R_nadir = I*12.5;       % number of links x min rate
+G_nadir = gamma_nav; % max acceptable GDOP
+
+% init ideal references for each user
+R_ideal = zeros(1,C);
+G_ideal = zeros(1,C);
+
+% ALL possible selections of I satellites
+combinations = nchoosek(1:S,I);
+
+for c = 1:C
+    %% Communication Reference
+    % isolated link rates without ISI
+    isolated_rates = zeros(S,1);
+
+    for s = 1:S
+        h = H{s}(:,c);
+
+        % MRT gives the max isolated-link SNR
+        SNR = P*norm(h)^2;
+        isolated_rates(s) = bandwidth/1e6 * log2(1+SNR);
+    end
+
+    % optimistic refernce (best I rates)
+    sorted_rates = sort(isolated_rates, 'descend');
+    R_ideal(c) = sum(sorted_rates(1:I));
+
+    %% Navigation Reference
+    GDOP_candidates = zeros(size(combinations,1),1);
+
+    for k = 1:size(combinations,1)
+
+        selected_sats = combinations(k,:);
+        GDOP_candidates(k) = calculate_GDOP(selected_sats,c,sat,user);
+    end
+
+    % lowest achievable GDOP among tested combos
+    G_ideal(c) = min(GDOP_candidates);
+end
+
+% Display
+fprintf('\n--- Utility Reference Values ---\n');
+
+for c = 1:C
+    fprintf('User %d:\n',c);
+    fprintf('R idead: %.4f Mb/s\n', R_ideal(c));
+    fprintf('G ideal: %.4f\n', G_ideal(c));
+end
+
+    %% Weighted Communication/Navigation Utility
+    % calc GDOP for the repaired assignment
+    GDOP_current = zeros(1,C);
+
+    for c = 1:C
+        selected_sats = find(assignment_repaired(:,c));
+        GDOP_current(c) = calculate_GDOP(selected_sats,c,sat,user);
+    end
+
+    % validate normalization denominators
+    assert(all(R_ideal > R_nadir), 'Rate ref must exceed the nadir rate.');
+    assert(all(G_ideal < G_nadir), 'Ideal GDOP must be below nadir GDOP');
+
+    % normalize comm/nav metric (17)
+    R_normalized = (user_rates-R_nadir)./(R_ideal-R_nadir);
+    G_normalized = (G_nadir-GDOP_current)./(G_nadir-G_ideal);
+
+    % weighted utility for each user (16)
+    utility_users = rho*R_normalized + (1-rho)*G_normalized;
+
+    % tot network utility
+    utility_total = sum(utility_users);
+    
+    %% Display Resutls
+    fprintf('\n--- Weighted Utility Resutls ---\n');
+    for c = 1:C
+        fprintf('\nUser %d:\n',c);
+        fprintf('Communication rate: %.4f Mb/s\n', user_rates(c));
+        fprintf('GDOP: %.4f\n', GDOP_current(c));
+
+        fprintf('Normalized rate: %.6f\n', R_normalized(c));
+        fprintf('Normalized GDOP: %.6f\n', G_normalized(c));
+        fprintf('User utility: %.6f\n', utility_users(c));
+    end
+    fprintf('\nTotal network utility: %.6f\n', utility_total);
+%% (NEW) Beamforming Optimization Cache
+% Store previously calculated DC solutions
+DC_cache = containers.Map('KeyType','char','ValueType','any');
+
+% Cache results from initial network optimization
+for s = 1:S
+
+    selected_users = find(assignment_repaired(s,:));
+
+    if isempty(selected_users)
+        continue;
+    end
+
+    % Unique key for satellite and its assigned users
+    key = sprintf('%d_%s',s,mat2str(selected_users));
+
+    DC_cache(key) = DC_results{s};
+
+end
+
+fprintf('Initial cached solutions: %d\n',DC_cache.Count);
+
+%% Iterative Satellite Switching Until Convergence
+% init from navigation repaired assignment
+assignment_current = assignment_repaired;
+utility_current = utility_total;
+% max number of outer-layer iterations
+max_outer_iter = 20;
+utility_tol = 1e-6;
+
+% store utility convergence history
+outer_history = utility_current;
+
+fprintf('\n--- Algorithm 2: Iterative Satellite Switching ---\n');
+
+for outer_iter = 1:max_outer_iter
+
+    % init best solution for this iteration
+    best_utility_iter = utility_current;
+    best_assignment_iter = assignment_current;
+    best_switch_iter = [];
+
+    % search all possible single-user switches
+    for c = 1:C
+        assigned = find(assignment_current(:,c));
+        unassigned = find(~assignment_current(:,c));
+
+        for s_exit = assigned.'
+
+            for s_join = unassigned.'
+
+                % generate candidate assignment
+                A_test = assignment_current;
+                A_test(s_exit,c) = 0;
+                A_test(s_join,c) = 1;
+
+                %% Structural Constraints
+                if any(sum(A_test,1) ~= I) || any(sum(A_test,2) > K)
+                    continue;
+                end
+
+                %% Nav Constraints
+                GDOP_test = zeros(1,C);
+                nav_ok = true;
+
+                for u = 1:C
+                    selected = find(A_test(:,u));
+                    GDOP_test(u) = calculate_GDOP(selected,u,sat,user);
+
+                    if ~isfinite(GDOP_test(u)) || GDOP_test(u) > gamma_nav
+                        nav_ok = false;
+                        break;
+                    end
+
+                end
+
+                if ~nav_ok
+                    continue;
+                end
+
+                %% Comm Optimization
+                rates_test = zeros(1,C);
+                comm_ok = true;
+
+                for s = 1:S
+                    selected_users = find(A_test(s,:));
+                    if isempty(selected_users)
+                        continue;
+                    end
+
+                    % (NEW) Unique satellite-user configuration
+                    key = sprintf('%d_%s',s,mat2str(selected_users));
+
+                    if isKey(DC_cache,key)
+
+                        % Reuse previous optimization result
+                        result_s = DC_cache(key);
+                    else
+                        % New configuration: perform DC optimization
+                        Hs_test = H{s}(:,selected_users);
+                        result_s = optimize_DC(Hs_test,P,bandwidth);
+
+                        % Save result for future reuse
+                        DC_cache(key) = result_s;
+                    end
+
+                    if ~result_s.feasible || any(~isfinite(result_s.rate))
+                        comm_ok = false;
+                        break;
+                    end
+
+                    rates_test(selected_users) = ...
+                        rates_test(selected_users) + result_s.rate;
+                end
+
+                if ~comm_ok
+                    continue;
+                end
+
+                %% Weighted Utility
+                R_norm_test = (rates_test - R_nadir)./(R_ideal - R_nadir);
+                G_norm_test = (G_nadir - GDOP_test)./(G_nadir - G_ideal);
+
+                utility_test = sum(rho*R_norm_test + (1-rho)*G_norm_test);
+
+                % keep largest utility improvement
+                if utility_test > best_utility_iter + utility_tol
+                    best_utility_iter = utility_test;
+                    best_assignment_iter = A_test;
+                    best_switch_iter = [c,s_exit,s_join];
+                end
+            end
+        end
+    end
+
+    %% Check Outer Layer Convergence
+    if isempty(best_switch_iter)
+        fprintf('No improving switch found.\n');
+        fprintf('Converged after %d iterations. \n', outer_iter - 1);
+        break;
+    end
+
+    %% Accept Best Switch
+    assignment_current = best_assignment_iter;
+    utility_current = best_utility_iter;
+    outer_history(end+1) = utility_current;
+
+    fprintf('Iteration %d: User %d, Sat %d -> %d, Utility = %.6f\n', ...
+        outer_iter, best_switch_iter(1), best_switch_iter(2),...
+        best_switch_iter(3), utility_current);
+end
+
+fprintf('Total cached DC solutions: %d\n', DC_cache.Count);
+
+%% Final Results
+fprintf('\n--- Final Satellite Assignment ---\n');
+disp('Final Satellite Assignment:');
+disp(assignment_current);
+fprintf('Final Weighted Utility: %.6f\n', utility_current);
+fprintf('Outer Iterations: %d\n', length(outer_history) - 1);
+
+%% Plot Convergence
+figure;
+plot(0:length(outer_history) - 1, outer_history, '-o', 'LineWidth', 1.5);
+xlabel('Outer Iteration');
+ylabel('Weighted Network Utility');
+title('Algorithm 2 - Satellite Selection Convergence');
+grid on;
+
+%% Final Two-Layer Optimization Validation
+fprintf('\n--- Final Solution Validation ---\n');
+
+% Structural Constraints
+user_count_ok = all(sum(assignment_current,1) == I);
+capacity_ok = all(sum(assignment_current,2) <= K);
+
+% Comm Constraints
+final_user_rates = zeros(1,C);
+final_link_rates = nan(S,C);
+final_DC_results = cell(S,1);
+
+final_comm_ok = true;
+final_max_power = 0;
+
+for s = 1:S
+    selected_users = find(assignment_current(s,:));
+
+    % skip inactive
+    if isempty(selected_users)
+        continue;
+    end
+
+    % optimize beamforming for final assignment
+    % Retrieve optimized beamforming result from cache
+    key = sprintf('%d_%s',s,mat2str(selected_users));
+
+    if isKey(DC_cache,key)
+        result_s = DC_cache(key);
+    else
+        Hs_final = H{s}(:,selected_users);
+        result_s = optimize_DC(Hs_final,P,bandwidth);
+        DC_cache(key) = result_s;
+    end
+
+    final_DC_results{s} = result_s;
+
+    % check finite rates and feasibility
+    if ~result_s.feasible || any(~isfinite(result_s.rate))
+        final_comm_ok = false;
+        fprintf('Satellite %d failed validation.\n',s);
+        continue;
+    end
+
+    % store indiv link rates, accum user comm rates, and check tx power
+    final_link_rates(s, selected_users) = result_s.rate;
+    final_user_rates(selected_users) = ...
+        final_user_rates(selected_users) + result_s.rate;
+    beam_powers = sum(abs(result_s.W).^2,1);
+    final_max_power = max(final_max_power, max(beam_powers));
+end
+
+% Nav Constraints
+final_GDOP = zeros(1,C);
+
+for c = 1:C
+    selected_sats = find(assignment_current(:,c));
+    final_GDOP(c) = calculate_GDOP(selected_sats,c,sat,user);
+end
+final_nav_ok = all(isfinite(final_GDOP)) && ...
+    all(final_GDOP <= gamma_nav);
+
+% Recalculate Weighted Utility
+if user_count_ok && capacity_ok && final_comm_ok && final_nav_ok
+    final_R_norm = ...
+        (final_user_rates - R_nadir)./(R_ideal - R_nadir);
+    final_G_norm = ...
+        (G_nadir - final_GDOP)./(G_nadir - G_ideal);
+    final_utility = sum(rho*final_R_norm + ...
+        (1-rho)*final_G_norm);
+else
+    final_utility = NaN;
+end
+
+%% Display Validation Results
+
+fprintf('\nSatellite count feasible: %d\n',user_count_ok);
+fprintf('Satellite capacity feasible: %d\n',capacity_ok);
+fprintf('Communication feasible: %d\n',final_comm_ok);
+fprintf('Navigation feasible: %d\n',final_nav_ok);
+
+fprintf('\nFinal user rates: %s Mb/s\n', ...
+    mat2str(final_user_rates,5));
+
+fprintf('Final GDOP: %s\n', ...
+    mat2str(final_GDOP,5));
+
+fprintf('Maximum beam power: %.4f W\n',final_max_power);
+
+fprintf('\nRecalculated utility: %.6f\n',final_utility);
+fprintf('Stored utility: %.6f\n',utility_current);
+
+fprintf('Utility difference: %.6e\n', ...
+    abs(final_utility - utility_current));
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+%% MRT Beamforming Comparison
+fprintf('\n--- MRT Beamforming Performance ---\n');
+
+% init MRT network results
+MRT_user_rates = zeros(1,C);
+MRT_link_rates = nan(S,C);
+MRT_network_sum_rate = 0;
+
+% use final optimized satellite assignment 
+for s = 1:S
+    selected_users = find(assignment_current(s,:));
+
+    if isempty(selected_users)
+        continue;
+    end
+
+    % extract channels for users
+    Hs = H{s}(:, selected_users);
+    [~,m] = size(Hs);
+
+    % MRT beamforming matrix
+    W_MRT = zeros(N,m);
+
+    for c = 1:m
+        h = Hs(:,c);
+        W_MRT(:,c) = sqrt(P)*h/norm(h);
+    end
+
+    % calc achievable rates
+    rates_MRT = zeros(1,m);
+
+    for c = 1:m
+        h = Hs(:,c);
+        % received powers
+        powers = abs(h'*W_MRT).^2;
+        % desired signal and interference
+        signal_power = powers(c);
+        interference_power = sum(powers) - signal_power;
+        % SINR and achievable rate
+        SINR = signal_power/(1 + interference_power);
+        rates_MRT(c) = bandwidth/1e6*log2(1+SINR);
+    end
+
+    % store link rates, accum user rates and sum rate
+    MRT_link_rates(s,selected_users) = rates_MRT;
+    MRT_user_rates(selected_users) = ...
+        MRT_user_rates(selected_users) + rates_MRT;
+    MRT_network_sum_rate = MRT_network_sum_rate + sum(rates_MRT);
+end
+
+%% MRT Results
+fprintf('MRT user rates: %s Mb/s\n', mat2str(MRT_user_rates,5));
+fprintf('MRT network sum rate: %.4f Mb/s\n', MRT_network_sum_rate);
+fprintf('DC network sum rate: %.4f Mb/s\n', sum(final_user_rates));
+
+%% ZF Beamforming Comparison
+fprintf('\n--- ZF Beamforming Performance ---\n');
+
+% init MRT network results
+ZF_user_rates = zeros(1,C);
+ZF_link_rates = nan(S,C);
+ZF_network_sum_rate = 0;
+
+% use final optimized satellite assignment 
+for s = 1:S
+    selected_users = find(assignment_current(s,:));
+
+    if isempty(selected_users)
+        continue;
+    end
+
+    % extract channels for users
+    Hs = H{s}(:, selected_users);
+    [~,m] = size(Hs);
+
+    % ZF beamforming pseudoinverse
+    W_ZF = pinv(Hs');
+    
+    % normalize each beam to power constraint
+    for c = 1:m
+        W_ZF(:,c) = sqrt(P)*W_ZF(:,c)/norm(W_ZF(:,c));
+    end
+
+    % calc achievable rates
+    rates_ZF = zeros(1,m);
+
+    for c = 1:m
+        h = Hs(:,c);
+        % received powers
+        powers = abs(h'*W_ZF).^2;
+        % desired signal and interference
+        signal_power = powers(c);
+        interference_power = sum(powers) - signal_power;
+        % SINR and achievable rate
+        SINR = signal_power/(1 + interference_power);
+        rates_ZF(c) = bandwidth/1e6*log2(1+SINR);
+    end
+
+    % store link rates, accum user rates and sum rate
+    ZF_link_rates(s,selected_users) = rates_ZF;
+    ZF_user_rates(selected_users) = ...
+        ZF_user_rates(selected_users) + rates_ZF;
+    ZF_network_sum_rate = ZF_network_sum_rate + sum(rates_ZF);
+end
+
+%% ZF Results
+fprintf('ZF user rates: %s Mb/s\n', mat2str(ZF_user_rates,5));
+fprintf('ZF network sum rate: %.4f Mb/s\n', ZF_network_sum_rate);
+fprintf('MRT network sum rate: %.4f Mb/s\n', MRT_network_sum_rate);
+fprintf('DC network sum rate: %.4f Mb/s\n', sum(final_user_rates));
+
+%% MMSE Beamforming Comparison
+fprintf('\n--- MMSE Beamforming Performance ---\n');
+
+% init MMSE network results
+MMSE_user_rates = zeros(1,C);
+MMSE_link_rates = nan(S,C);
+MMSE_network_sum_rate = 0;
+
+% use final optimized satellite assignment 
+for s = 1:S
+    selected_users = find(assignment_current(s,:));
+
+    if isempty(selected_users)
+        continue;
+    end
+
+    % extract channels for users
+    Hs = H{s}(:, selected_users);
+    [~,m] = size(Hs);
+
+    % MMSE regularization
+    alpha = 1/P;
+    
+    % calc MMSE beamforming matrix
+    W_MMSE = Hs*((Hs'*Hs + alpha*eye(m))\eye(m));
+    % normalize each beam to power constraint
+    for c = 1:m
+        W_MMSE(:,c) = sqrt(P)*W_MMSE(:,c)/norm(W_MMSE(:,c));
+    end
+
+    % calc achievable rates
+    rates_MMSE = zeros(1,m);
+
+    for c = 1:m
+        h = Hs(:,c);
+        % received powers
+        powers = abs(h'*W_MMSE).^2;
+        % desired signal and interference
+        signal_power = powers(c);
+        interference_power = sum(powers) - signal_power;
+        % SINR and achievable rate
+        SINR = signal_power/(1 + interference_power);
+        rates_MMSE(c) = bandwidth/1e6*log2(1+SINR);
+    end
+
+    % store link rates, accum user rates and sum rate
+    MMSE_link_rates(s,selected_users) = rates_MMSE;
+    MMSE_user_rates(selected_users) = ...
+        MMSE_user_rates(selected_users) + rates_MMSE;
+    MMSE_network_sum_rate = MMSE_network_sum_rate + sum(rates_MMSE);
+end
+
+%% MMSE Results
+fprintf('MMSE user rates: %s Mb/s\n', mat2str(MMSE_user_rates,5));
+fprintf('MMSE network sum rate: %.4f Mb/s\n', MMSE_network_sum_rate);
+fprintf('MRT network sum rate: %.4f Mb/s\n', MRT_network_sum_rate);
+fprintf('ZF network sum rate: %.4f Mb/s\n', ZF_network_sum_rate);
+fprintf('DC network sum rate: %.4f Mb/s\n', sum(final_user_rates));
+
+%% Beamforming Algorithm Comparison Plot
+% store network sum rates (Mb/s)
+beamforming_rates = [MRT_network_sum_rate, ZF_network_sum_rate, ...
+    MMSE_network_sum_rate, sum(final_user_rates)];
+
+% alg labels
+algorithms = {'MRT', 'ZF', 'MMSE', 'DC'};
+
+% plot network sum rate comparison
+figure;
+bar(beamforming_rates);
+
+set(gca,'XTick',1:4,'XTickLabel',algorithms);
+ylabel('Network Sum Rate (Mb/s)');
+xlabel('Beamforming Algorithm');
+title('Beamforming Algorithm Performance Comparison');
+grid on;
+
+% display numerical values above bars
+for k = 1:length(beamforming_rates)
+    text(k,beamforming_rates(k)+2, ...
+        sprintf('%.2f',beamforming_rates(k)), ...
+        'HorizontalAlignment','center');
+end
+ylim([0,max(beamforming_rates)*1.15]);
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+%% Save Beamforming Comparison Results
+% store results for current number of users
+results_C = C;
+results_rates = [MRT_network_sum_rate, ZF_network_sum_rate, ...
+    MMSE_network_sum_rate, sum(final_user_rates)];
+% save each user-count experiment separately
+filename = sprintf('Beamforming_C%d.mat', C);
+save(filename, 'results_C', 'results_rates');
+fprintf('\nSaved results for C = %d users.\n', C);
+fprintf('File: %s\n', filename);
+
+%% DC Beamforming Convergence Plot
+% find satellite serving multiple users
+s_plot = [];
+for s = 1:S
+    if sum(assignment_current(s,:)) >= 2 && ...
+            ~isempty(final_DC_results{s}.history)
+        s_plot = s;
+        break;
+    end
+end
+
+assert(~isempty(s_plot), ...
+    'No multiuser satellite available for DC convergence plot.');
+% retrieve stored DC optimization results
+result_plot = final_DC_results{s_plot};
+% sum rate history (Mb/s)
+DC_history = result_plot.history;
+% iteration index
+iterations = 0:length(DC_history)-1;
+
+% DC Convergence Plot
+figure;
+plot(iterations,DC_history,'-o','LineWidth',1.5);
+xlabel('DC Iteration');
+ylabel('Satellite Sum Rate (Mb/s)');
+title(sprintf('DC Beamforming Convergence - Satellite %d', s_plot));
+xticks(iterations);
+grid on;
+
+% DC Convergence Results
+fprintf('\n--- DC Beamforming Convergence ---\n');
+fprintf('Satellite: %d\n',s_plot);
+fprintf('Assigned users: %s\n', ...
+    mat2str(find(assignment_current(s_plot,:))));
+fprintf('Initial sum rate: %.4f Mb/s\n',DC_history(1));
+fprintf('Final sum rate: %.4f Mb/s\n',DC_history(end));
+fprintf('DC iterations: %d\n',length(DC_history)-1);
+
+%% Saving Sum Rate for Serving Satellite Figure (I)
+% final DC sum rate (Mb/s)
+DC_sum_rate = sum(final_user_rates);
+% save result for the current value of I
+filename_I = sprintf('SumRate_I%d.mat',I);
+save(filename_I,'I','C','DC_sum_rate', 'final_comm_ok', 'final_nav_ok');
+fprintf('\n--- Serving Satellite Study ---\n');
+fprintf('Serving satellites per user: %d\n',I);
+fprintf('DC network sum rate: %.4f Mb/s\n',DC_sum_rate);
+fprintf('Saved file: %s\n',filename_I);
+
+%% Local Function - Calculate User GDOP
+function gdop = calculate_GDOP(selected_sats, c, sat, user)
+
+    % at least four sats required
+    if numel(selected_sats) < 4
+        gdop = Inf;
+        return;
+    end
+
+    % init geometry matrix
+    A = zeros(numel(selected_sats), 4);
+
+    for k = 1:numel(selected_sats)
+        s = selected_sats(k);
+        r = sat(s,:) - user(c,:);
+        distance = norm(r);
+        A(k,:) = [-r/distance, 1];
+    end
+
+    normal_matrix = A'*A;
+    if rcond(normal_matrix) < 1e-12
+        gdop = Inf;
+    else
+        gdop = sqrt(real(trace(normal_matrix \ eye(4))));
+    end
+end
+
+
+%% Local Function - DC Beamforming Optimization
+
+function result = optimize_DC(Hs, P, bandwidth)
+
+    % number of antennas and assigned users
+    [N,m] = size(Hs);
+
+    % optimization parameters
+    min_rate = 12.5;   % min rate per link (Mb/s)
+    max_iter = 20;  % max DC iterations
+    %tol = 1e-3;     % convergence tolerance (Mb/s)
+    tol = 0.5;     % convergence tolerance (Mb/s)
+
+    % init output structure
+    result.W = zeros(N,m);
+    result.rate = nan(1,m);
+    result.sum_rate = NaN;
+    result.feasible = false;
+    result.history = [];
+    result.rank_fraction = nan(1,m);
+    result.status = 'Not solved';
+
+    %% MRT initialization
+    W0 = zeros(N,m);
+    for c = 1:m
+        % user CH vector
+        h = Hs(:,c);
+        % MRT beamforming weights
+        W0(:,c) = sqrt(P)*h/norm(h);
+    end
+
+    %% Calculate initial transmission rates
+
+    rates_0 = zeros(1,m);
+
+    for c = 1:m
+        h = Hs(:,c);
+
+        % received powers from all assigned beams
+        powers = abs(h'*W0).^2;
+
+        % desired signal and interference
+        signal_power = powers(c);
+        interference_power = sum(powers) - signal_power;
+
+        % SINR
+        SINR = signal_power/(1 + interference_power);
+
+        % rate (Mb/s)
+        rates_0(c) = bandwidth/1e6*log2(1 + SINR);
+    end
+
+    %% Singe User Case Outputs
+    if m == 1
+        result.W = W0;
+        result.rate = rates_0;
+        result.sum_rate = sum(rates_0);
+        result. feasible = all(rates_0 >= min_rate);
+        result.history = result.sum_rate;
+        result.rank_fraction = ones(1,m);
+        result.status = 'Single user MRT';
+        return
+    end
+
+    %% Reduced Dimensional Covariance Initialization
+    % orthonormal channel-subspace basis
+    U = orth(Hs);
+    d = size(U,2);
+
+    % project channels into reduced subspace
+    H_red = U'*Hs;
+    % init reduced covariance matrices using MRT
+    Z_old = zeros(d,d,m);
+
+    for c = 1:m
+        v = U'*W0(:,c);
+        Z_old(:,:,c) = v*v';
+    end
+
+    %% Iterative DC Programming
+    rate_history = zeros(1, max_iter + 1);
+    rate_history(1) = sum(rates_0);
+
+    completed_iter = 0;
+    
+    for iter = 1:max_iter
+        % interference at previous solution
+        I_old = zeros(m,1);
+
+        for i = 1:m
+            h = H_red(:,i);
+
+            for j = 1:m
+                if j ~= i
+                    I_old(i) = I_old(i) + real(h'*Z_old(:,:,j)*h);
+                end
+            end
+        end
+
+        %% CVX Optimization
+
+        cvx_begin quiet
+            
+            variable Znext(d,d,m) complex
+            expressions gain(m,m) surrogate(m)
+            
+            for i = 1:m
+                h = H_red(:,i);
+                
+                % received power from each beam
+                for j = 1:m
+                    gain(i,j) = real(h'*Znext(:,:,j)*h);
+                end
+
+                % interference from other beams
+                other = [1:i-1, i+1:m];
+                interference = sum(gain(i, other));
+
+                % total received power logarithm
+                f_cvx = log(1+sum(gain(i,:)))/log(2);
+
+                % first-order taylor approximation
+                g_taylor = log(1+I_old(i))/log(2) + ...
+                    (interference-I_old(i))/((1+I_old(i))*log(2));
+
+                % surrogate rate (bits/s/Hz)
+                surrogate(i) = f_cvx - g_taylor;
+            end
+
+            % maximize approx sum rate
+            maximize(sum(surrogate))
+
+            subject to
+
+                for j = 1:m
+                    % PSD constraint
+                    Znext(:,:,j) == hermitian_semidefinite(d);
+
+                    % max power per beam
+                    real(trace(Znext(:,:,j))) <= P;
+                end
+
+                % minimum rate per assigned user
+                for i = 1:m
+                    surrogate(i) >= min_rate*1e6/bandwidth;
+                end
+        cvx_end
+
+        %% Check CVX Status
+        result.status = cvx_status;
+
+        if ~strcmp(cvx_status, 'Solved') && ...
+                ~strcmp(cvx_status, 'Inaccurate/Solved')
+            warning('DC Optimization Failed: %s', cvx_status);
+            return;
+        end
+
+        %% Evaluate True Covariance Based Rates
+        rates_iteration = zeros(1,m);
+
+        for i = 1:m
+            h = H_red(:,i);
+            powers = zeros(1,m);
+
+            for j = 1:m
+                powers(j) = max(0, real(h'*Znext(:,:,j)*h));
+            end
+
+            signal_power = powers(i);
+            interference_power = sum(powers) - signal_power;
+
+            SINR = signal_power/(1 + interference_power);
+            rates_iteration(i) = bandwidth/1e6*log2(1+SINR);
+        end
+
+        sum_rate_iteration = sum(rates_iteration);
+
+        % store convergence history
+        rate_history(iter+1) = sum_rate_iteration;
+
+        % update covariance matrices
+        Z_old = Znext;
+        completed_iter = iter;
+
+        % check convergence
+        if abs(rate_history(iter+1) - rate_history(iter)) < tol
+            break;
+        end
+        
+    end
+
+    result.history = rate_history(1:completed_iter+1);
+
+    %% Recovering Final Beamforming Vectors
+    W_opt = zeros(N,m);
+    rank_fraction = zeros(1,m);
+
+    for c = 1:m
+
+        % final reduced covariance matrix
+        Zc = (Z_old(:,:,c) + Z_old(:,:,c)')/2;
+
+        % eigenvalue decomposition
+        [V,D] = eig(Zc);
+        eigen_values = max(real(diag(D)),0);
+
+        [lambda_max, index] = max(eigen_values);
+
+        % rank 1 beamforming recovery
+        W_opt(:,c) = sqrt(lambda_max)*U*V(:,index);
+
+        % principal eigenvalue fraction
+        rank_fraction(c) = lambda_max/max(sum(eigen_values), eps);
+    end
+
+    %% Calculate Rates After Recovery
+    rates_opt = zeros(1,m);
+
+    for c = 1:m
+        h = Hs(:,c);
+        powers = abs(h'*W_opt).^2;
+
+        signal_power = powers(c);
+        interference_power = sum(powers) - signal_power;
+
+        SINR = signal_power/(1 + interference_power);
+        rates_opt(c) = bandwidth/1e6*log2(1+SINR);
+    end
+
+    %% Final Outputs
+    result.W = W_opt;
+    result.rate = rates_opt;
+    result.sum_rate = sum(rates_opt);
+    result.rank_fraction = rank_fraction;
+
+    % Verify recovered rates and tx powers
+    rate_ok = all(isfinite(rates_opt)) && all(rates_opt >= min_rate-1e-3);
+    beam_power = sum(abs(W_opt).^2,1);
+    power_ok = all(beam_power <= P*(1+1e-5));
+
+    result.feasible = rate_ok && power_ok;
+end
