@@ -1,0 +1,97 @@
+%% Figure 2 Style Beamforming Comparison
+clear; clc; close all;
+
+% numbers of users
+user_counts = 1:8;
+
+% init results matrix
+% col: MRT, ZF, MMSE, DC
+rates = zeros(length(user_counts),4);
+
+%% load simulation resuts
+for k = 1:length(user_counts)
+    C = user_counts(k);
+
+    % load results for each user count
+    filename = sprintf('Beamforming_C%d.mat',C);
+    data = load(filename);
+
+    % store sum rates
+    rates(k,:) = data.results_rates;
+end
+
+% convert Mb/s to Gbps
+rates = rates/1000;
+
+%% Plot Beamforming Performance
+figure;
+plot(user_counts, rates(:,1), '-o', 'LineWidth',1.5);
+hold on;
+
+plot(user_counts, rates(:,2), '-s', 'LineWidth',1.5);
+plot(user_counts, rates(:,3), '-^', 'LineWidth',1.5);
+plot(user_counts, rates(:,4), '-d', 'LineWidth',1.5);
+
+xlabel('Number of Users');
+ylabel('Network Sum Rate (Gbps)');
+title('Beamforming Performance vs. Number of Users');
+legend('MRT','ZF','MMSE', 'DC','Location','northwest');
+
+xticks(user_counts);
+grid on;
+hold off;
+
+%% Table of Results
+results_table = array2table([user_counts(:),rates], ...
+    'VariableNames',{'Users','MRT','ZF','MMSE','DC'});
+disp(results_table);
+
+% Number of serving satellites per user
+I_values = 4:9;
+
+% Initialize sum rate array
+DC_rates = zeros(size(I_values));
+
+%% Load saved results
+
+for k = 1:length(I_values)
+
+    I = I_values(k);
+
+    % Load saved simulation for each I
+    filename = sprintf('SumRate_I%d.mat',I);
+    data = load(filename);
+
+    % Verify saved solution was feasible
+    assert(data.final_comm_ok && data.final_nav_ok, ...
+        'Infeasible result for I = %d',I);
+
+    % Store final DC sum rate (Mb/s)
+    DC_rates(k) = data.DC_sum_rate;
+
+end
+
+% Convert Mb/s to Gbps
+DC_rates = DC_rates/1000;
+
+%% Plot
+
+figure;
+
+plot(I_values,DC_rates,'-o','LineWidth',1.5, ...
+    'MarkerSize',7);
+
+xlabel('Number of Serving Satellites per User (I)');
+ylabel('Network Sum Rate (Gbps)');
+title('Sum Rate vs. Number of Serving Satellites');
+
+xticks(I_values);
+ylim([0 4]);
+grid on;
+
+%% Display Results
+
+results_table = table(I_values(:),DC_rates(:), ...
+    'VariableNames',{'ServingSatellites','SumRate_Gbps'});
+
+disp(results_table);
